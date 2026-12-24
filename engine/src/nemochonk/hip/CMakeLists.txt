@@ -126,7 +126,8 @@ target_link_libraries(nc_vmm_probe PRIVATE nemochonk_core)
 set(_ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
   list(APPEND _ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp
-       ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp)
+       ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_gpux.cpp)
+  set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_gpux.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
@@ -136,13 +137,17 @@ target_include_directories(ncx_cpuexp PUBLIC ${_nc_dir}/ncx ${_engine_root}/incl
 target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
 target_compile_options(ncx_cpuexp PRIVATE -O3)
 if(_nc_is_x86)
-  target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
+  target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1 NCX_CPUX_HAVE_EXACT=1)
 endif()
 if(WIN32)
   target_compile_definitions(ncx_cpuexp PRIVATE _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 endif()
 target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 target_link_libraries(ncx PRIVATE ncx_cpuexp)
+
+add_executable(ncx_cpu_exact_test EXCLUDE_FROM_ALL ${_nc_dir}/ncx/ncx_cpu_exact_test.cpp ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_pack.cpp)
+target_include_directories(ncx_cpu_exact_test PRIVATE ${_nc_dir}/ncx)
+target_link_libraries(ncx_cpu_exact_test PRIVATE nemochonk_core ncx_cpuexp ncx_zstd)
 
 # naming: the ncx runtime ships as strata-nemochonk (--serve / --version / --info entry points); the PR #10138 engine exe is built as strata-nemochonk-pr
 set_target_properties(ncx PROPERTIES OUTPUT_NAME strata-nemochonk)

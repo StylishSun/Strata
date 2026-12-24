@@ -243,6 +243,40 @@ struct NcxCpuExpertPool::Impl {
     std::vector<int> q1idx;      // job -> row of q1
 
 
+    // exact mode: int8 inputs with one scale per 128 values
+    bool use_x = false;
+    std::vector<float> act_tab;
+    std::vector<int8_t> xq1, xq2;  // [n][768], [n][4096]
+    std::vector<float> xs1, xs2;   // [n][6], [n][32]
+#if defined(NCX_CPUX_HAVE_EXACT)
+    void w1_exact(int u, int b, int nb) {
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const int8_t* q[UMAX];
+        const float* sc[UMAX];
+        for (int m = 0; m < M; ++m) { const size_t r = (size_t)q1idx[(size_t)mj[m]]; q[m] = xq1.data() + r * W1_COLS; sc[m] = xs1.data() + r * 6; }
+        for (int bb = b; bb < b + nb; ++bb) {
+            alignas(64) float h[UMAX][P1_BLK];
+            float* outs[UMAX];
+            for (int m = 0; m < M; ++m) outs[m] = h[m];
+            gpux_rows(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, q, sc, M, outs);
+            for (int m = 0; m < M; ++m)
+                gpux_post128(h[m], 1 | ((j0.flags & 2) ? 2 : 0), act_tab.data(), xq2.data() + (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK, xs2.data() + (size_t)mj[m] * 32 + bb);
+        }
+    }
+    void w2_exact(int u, int r0, int nr) {
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const int8_t* q[UMAX];
+        const float* sc[UMAX];
+        float* outs[UMAX];
+        for (int m = 0; m < M; ++m) { q[m] = xq2.data() + (size_t)mj[m] * W1_ROWS; sc[m] = xs2.data() + (size_t)mj[m] * 32; outs[m] = jobs[mj[m]].y + r0; }
+        gpux_rows(T, j0.c2, j0.w2_ptr ? j0.w2_ptr : j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, q, sc, M, outs);
+    }
+#endif
+
     // Units: jobs on the same slab (several tokens routed to one expert) are grouped, up to UMAX per unit, and run
     // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit.
     static constexpr int UMAX = 8;
@@ -260,6 +294,9 @@ struct NcxCpuExpertPool::Impl {
 
     // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
     void w1_blocks(int u, int b, int nb) {
+#if defined(NCX_CPUX_HAVE_EXACT)
+        if (use_x) { w1_exact(u, b, nb); return; }
+#endif
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
@@ -296,6 +333,9 @@ struct NcxCpuExpertPool::Impl {
         }
     }
     void w2_rows(int u, int r0, int nr) {
+#if defined(NCX_CPUX_HAVE_EXACT)
+        if (use_x) { w2_exact(u, r0, nr); return; }
+#endif
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
@@ -443,6 +483,22 @@ bool NcxCpuExpertPool::set_int8(bool on) {
     return I.use_q;
 }
 bool NcxCpuExpertPool::int8() const { return p_->use_q; }
+uint32_t NcxCpuExpertPool::exact_table_first() { return GPUX_ACT_LO; }
+size_t NcxCpuExpertPool::exact_table_size() { return (size_t)(GPUX_ACT_HI - GPUX_ACT_LO); }
+bool NcxCpuExpertPool::exact() const { return p_->use_x; }
+bool NcxCpuExpertPool::set_exact(std::vector<float> act_tab) {
+    Impl& I = *p_;
+    if (I.pending) I.finish();
+    I.use_x = false;
+#if defined(NCX_CPUX_HAVE_EXACT)
+    if (act_tab.size() == exact_table_size() && cpu_has("avx2")) {
+        I.act_tab = std::move(act_tab);
+        I.use_x = true;
+        I.use_q = false;
+    }
+#endif
+    return I.use_x;
+}
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
 
 void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
@@ -497,6 +553,30 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         I.p1_cap = nu;
     }
     for (int u = 0; u < nu; ++u) I.p1_left[u].store(I.i1, std::memory_order_relaxed);
+#if defined(NCX_CPUX_HAVE_EXACT)
+    if (I.use_x) {  // transform + quantise each distinct (token, rotated or not) input once
+        I.q1idx.resize((size_t)n);
+        I.xq1.resize((size_t)n * W1_COLS);
+        I.xs1.resize((size_t)n * 6);
+        I.xq2.resize((size_t)n * W1_ROWS);
+        I.xs2.resize((size_t)n * 32);
+        int nq = 0;
+        for (int j = 0; j < n; ++j) {
+            int found = -1;
+            for (int k = 0; k < j; ++k)
+                if (jobs[k].z == jobs[j].z && ((jobs[k].flags ^ jobs[j].flags) & 1) == 0) { found = I.q1idx[(size_t)k]; break; }
+            if (found < 0) {
+                found = nq++;
+                for (int b = 0; b < 6; ++b) {
+                    alignas(64) float v[128];
+                    std::memcpy(v, jobs[j].z + b * 128, sizeof(v));
+                    gpux_post128(v, (jobs[j].flags & 1) ? 2 : 0, nullptr, I.xq1.data() + (size_t)found * W1_COLS + b * 128, I.xs1.data() + (size_t)found * 6 + b);
+                }
+            }
+            I.q1idx[(size_t)j] = found;
+        }
+    } else {
+#endif
     size_t need_zh = 0;
     for (int j = 0; j < n; ++j) if ((jobs[j].flags & 1) && !jobs[j].zh) ++need_zh;
     I.zh_buf.resize(need_zh * W1_COLS);
@@ -537,6 +617,9 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
             I.q1idx[(size_t)j] = found;
         }
     }
+#if defined(NCX_CPUX_HAVE_EXACT)
+    }
+#endif
     I.done.store(0, std::memory_order_relaxed);
     I.total_items = total;
     I.pending = true;

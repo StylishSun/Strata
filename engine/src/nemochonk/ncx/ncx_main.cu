@@ -1069,6 +1069,10 @@ struct Engine {
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
     int cpu_threads = -1, cpu_admit = 3;
+#if defined(STRATA_USE_HIP)
+    void setup_cpu_exact();
+    bool check_cpu_exact();
+#endif
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
@@ -3636,6 +3640,9 @@ void Engine::setup_experts() {
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+#if defined(STRATA_USE_HIP)
+            setup_cpu_exact();
+#endif
             h_lat.assign(cpu_t * LAT, 0);
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
@@ -4648,6 +4655,112 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
 }
 
 // give the slots back: untouched lent slots are reused directly (zero PCIe copy!); clobbered ones are batch-restored
+#if defined(STRATA_USE_HIP)
+// Real experts of the pack (up to 10, every codec pair) with 8 random tokens on the card and on the CPU: false if a single bit differs. The bits depend on the
+// device library and may depend on the card, so they are compared where they are used instead of trusting a list of cards.
+bool Engine::check_cpu_exact() {
+    constexpr int TK = 8, K = 10, P = TK * K;
+    std::map<std::pair<int, int>, std::vector<const ncx::Expert*>> by;
+    for (const ncx::Expert& x : pack.experts) if (x.bytes) by[{x.c1, x.c2}].push_back(&x);
+    std::vector<const ncx::Expert*> ex;
+    for (size_t round = 0; (int)ex.size() < K && round < (size_t)K; ++round)
+        for (auto& kv : by) if ((int)ex.size() < K && round < kv.second.size()) ex.push_back(kv.second[round * (kv.second.size() / K)]);
+    if ((int)ex.size() < K) return false;
+    std::vector<size_t> at;
+    size_t total = 0;
+    for (const ncx::Expert* x : ex) { at.push_back(total); total += (x->bytes + 255) & ~255ull; }
+    std::vector<uint8_t> ram(total + 64);
+    for (int k = 0; k < K; ++k) if (!pack.pread_all(ram.data() + at[(size_t)k], ex[(size_t)k]->off, ex[(size_t)k]->bytes)) return false;
+    // token sizes from "all below the table" to "clamped"; rounded to bf16 like the latents
+    std::vector<uint16_t> zb((size_t)TK * LAT);
+    std::vector<float> zf((size_t)TK * LAT), yg((size_t)P * LAT), yc((size_t)P * LAT);
+    std::mt19937 rng(5);
+    const float amp[TK] = {0.05f, 0.3f, 1.f, 1.f, 3.f, 8.f, 20.f, 60.f};
+    for (size_t i = 0; i < zf.size(); ++i) {
+        const float v = amp[i / LAT] * ((float)(rng() >> 8) * (2.0f / 16777216.0f) - 1.0f);
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        zb[i] = (uint16_t)(u >> 16);
+        u &= 0xFFFF0000u;
+        std::memcpy(&zf[i], &u, 4);
+    }
+    // one allocation: slabs | descriptors | ids | pairs | latents | e8p | y | aq | as | h | a
+    const size_t part[11] = {total, K * sizeof(ncx::ExpDesc), P * 4, P * 4, zb.size() * 2, 2048, yg.size() * 4, (size_t)P * 8192, (size_t)P * 32 * 4, (size_t)P * 4096 * 4, (size_t)P * 4096 * 4};
+    size_t o[11], sum = 0;
+    for (int i = 0; i < 11; ++i) { o[i] = sum; sum += (part[i] + 255) & ~255ull; }
+    uint8_t* d = nullptr;
+    if (cudaMalloc(&d, sum) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    std::vector<ncx::ExpDesc> tab;
+    std::vector<ncx::NcxCpuExpertJob> jobs;
+    std::vector<int> ids((size_t)P), pairs((size_t)P);
+    for (int k = 0; k < K; ++k) {
+        const ncx::Expert& x = *ex[(size_t)k];
+        uint16_t fl = x.flags;
+        if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+        if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+        tab.push_back({d + at[(size_t)k], x.w2off, x.c1, x.c2, fl});
+    }
+    for (int p = 0; p < P; ++p) {
+        const int k = p % K;
+        ids[(size_t)p] = k;
+        pairs[(size_t)p] = p;
+        ncx::NcxCpuExpertJob j{};
+        j.slab = ram.data() + at[(size_t)k];
+        j.w2off = (uint32_t)tab[(size_t)k].w2off; j.c1 = (uint8_t)tab[(size_t)k].c1; j.c2 = (uint8_t)tab[(size_t)k].c2; j.flags = (uint16_t)tab[(size_t)k].flags;
+        j.z = zf.data() + (size_t)(p / K) * LAT;
+        j.y = yc.data() + (size_t)p * LAT;
+        jobs.push_back(j);
+    }
+    CK(cudaMemcpy(d, ram.data(), total, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d + o[1], tab.data(), part[1], cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d + o[2], ids.data(), part[2], cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d + o[3], pairs.data(), part[3], cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d + o[4], zb.data(), part[4], cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d + o[5], pack.e8p, 2048, cudaMemcpyHostToDevice));
+    ncx::ExpertScratch sc;
+    sc.y = (float*)(d + o[6]); sc.aq = (int8_t*)(d + o[7]); sc.as = (float*)(d + o[8]); sc.h = (float*)(d + o[9]); sc.a = (float*)(d + o[10]);
+    cpool->run(jobs.data(), P);
+    const int saved = ncx::g_expert_i8;
+    ncx::g_expert_i8 = acfg.expert_i8;
+    ncx::set_expert_rows(TK);
+    bool same = true;
+    for (int form = 0; form < 2; ++form) {  // with a pair list (a step with misses) and without (all experts in VRAM)
+        ncx::launch_expert_prep((const __nv_bfloat16*)(d + o[4]), TK, sc, st);
+        ncx::launch_expert_pairs((const ncx::ExpDesc*)(d + o[1]), (const int*)(d + o[2]), form ? nullptr : (const int*)(d + o[3]), P, K, CLAMP, d + o[5], sc, st);
+        CK(cudaMemcpyAsync(yg.data(), sc.y, part[6], cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        same = same && std::memcmp(yg.data(), yc.data(), part[6]) == 0;
+    }
+    ncx::g_expert_i8 = saved;
+    cudaFree(d);
+    return same;
+}
+// NCX_CPU_EXACT=1 (opt-in): the CPU experts give the same bits as this card's int8 decode kernels, so the text does not depend on where a miss was computed.
+void Engine::setup_cpu_exact() {
+    const char* v = std::getenv("NCX_CPU_EXACT");
+    if (!v || std::atoi(v) == 0) return;
+    auto codec_ok = [](int c) { return c == ncx::C_MXFP4 || c == ncx::C_S3_K || c == ncx::C_S2_E8P; };
+    bool ok = acfg.expert_i8 == 1;
+    for (const ncx::Expert& x : pack.experts) if (x.bytes && !(codec_ok(x.c1) && codec_ok(x.c2))) { ok = false; break; }
+    constexpr size_t STEP = (size_t)4 << 20;
+    float* d_act = nullptr;
+    ok = ok && cudaMalloc(&d_act, STEP * 4) == cudaSuccess;
+    if (ok) {
+        std::vector<float> act(ncx::NcxCpuExpertPool::exact_table_size());  // 128 MiB of RAM
+        for (size_t o = 0; o < act.size(); o += STEP) {
+            const size_t n = std::min(STEP, act.size() - o);
+            ncx::launch_act_table(d_act, ncx::NcxCpuExpertPool::exact_table_first() + (uint32_t)o, (int)n, st);
+            CK(cudaMemcpyAsync(act.data() + o, d_act, n * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+        }
+        cudaFree(d_act);
+        ok = cpool->set_exact(std::move(act));
+    }
+    if (ok && !check_cpu_exact()) { cpool->set_exact({}); ok = false; }
+    std::fprintf(stderr, "[ncx] CPU experts: same bits as the GPU kernels: %s\n", ok ? "on (checked on this card)" : "not possible here, off");
+}
+#endif
+
 void Engine::pp_end() {
     if (!pp_on) return;
     const double t0 = now_s();

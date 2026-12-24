@@ -137,4 +137,13 @@ void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows,
 void rows_dot_iq_m_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 #endif
 
+// ---- same bits as the GPU's int8 decode kernels (ncx_cpu_expert_gpux.cpp) ----
+constexpr uint32_t GPUX_ACT_LO = 0x41200000u, GPUX_ACT_HI = 0x43200000u;  // h = 10 .. 160: activation values taken from the GPU, indexed by the float's bits
+#if defined(NCX_CPUX_HAVE_EXACT)
+bool gpux_code_ok(int code);
+void gpux_rows(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const int8_t* const* xq, const float* const* xsc, int M,
+               float* const* outs);
+void gpux_post128(float* h, int mode, const float* act_tab, int8_t* q, float* scale);
+#endif
+
 }  // namespace ncx::cpux
