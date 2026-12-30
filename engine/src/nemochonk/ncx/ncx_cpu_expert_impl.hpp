@@ -137,13 +137,17 @@ void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows,
 void rows_dot_iq_m_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 #endif
 
-// ---- same bits as the GPU's int8 decode kernels (ncx_cpu_expert_gpux.cpp) ----
-constexpr uint32_t GPUX_ACT_LO = 0x41200000u, GPUX_ACT_HI = 0x43200000u;  // h = 10 .. 160: activation values taken from the GPU, indexed by the float's bits
+// ---- exact mode: same bits as the GPU's int8 decode kernels (ncx_cpu_expert_exact.cpp) ----
+constexpr uint32_t EXACT_ACT_LO = 0x41200000u, EXACT_ACT_HI = 0x43200000u;  // h = 10 .. 160: activation values taken from the GPU, indexed by the float's bits
 #if defined(NCX_CPUX_HAVE_EXACT)
-bool gpux_code_ok(int code);
-void gpux_rows(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const int8_t* const* xq, const float* const* xsc, int M,
-               float* const* outs);
-void gpux_post128(float* h, int mode, const float* act_tab, int8_t* q, float* scale);
+void exact_rows(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const int8_t* const* xq, const float* const* xsc, int M,
+                float* const* outs);
+void exact_act(float* h, int n, const float* act_tab);
+void exact_post128(float* h, int mode, const float* act_tab, int8_t* q, float* scale);
+#else  // never called: set_exact() refuses
+inline void exact_rows(const Tables&, int, const uint8_t*, int, int, int, int, const int8_t* const*, const float* const*, int, float* const*) {}
+inline void exact_act(float*, int, const float*) {}
+inline void exact_post128(float*, int, const float*, int8_t*, float*) {}
 #endif
 
 }  // namespace ncx::cpux

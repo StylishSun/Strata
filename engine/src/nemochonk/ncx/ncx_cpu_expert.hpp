@@ -50,10 +50,13 @@ public:
     // NCX_CPU_INT8=1 turns it on); force_isa() turns it off.
     bool set_int8(bool on);
     bool int8() const;
-    // Same bits as the GPU's int8 decode kernels (sm86q::k_w1q / k_w2q, one int8 plane), so the text does not depend on where an expert is computed.
-    // AVX2, MXFP4 / S3_K / S2_E8P. act_tab: exact_table_size() values of the device's activation for the floats with the bits exact_table_first() + i.
+    // Exact mode: the same bits as the GPU's int8 decode kernels (sm86q::k_w1q / k_w2q, one int8 plane), so the text does not depend on where an expert
+    // is computed. AVX2; every job's codecs must pass exact_codec(). act_tab: exact_table_size() values of the device's activation for the floats with
+    // the bits exact_table_first() + i; an empty table turns the mode off. Goes before the int8 mode, which is kept. Returns whether it is active.
     bool set_exact(std::vector<float> act_tab);
     bool exact() const;
+    void exact_activation(float* h, int n) const;  // the mode's activation in place, for the check against the device; n: multiple of 8, exact() only
+    static bool exact_codec(int code);  // MXFP4, S3_K, S2_E8P
     static uint32_t exact_table_first();
     static size_t exact_table_size();
     // Jobs with the same slab pointer (several tokens routed to one expert, e.g. prefill or a speculative batch) are

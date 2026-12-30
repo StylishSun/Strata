@@ -1,10 +1,11 @@
-// ncx_cpu_expert_gpux.cpp - AVX2 routed-expert kernels that give the same bits as the GPU's int8 decode kernels (sm86q::k_w1q<false> / k_w2q<.., false>
+// ncx_cpu_expert_exact.cpp - AVX2 routed-expert kernels that give the same bits as the GPU's int8 decode kernels (sm86q::k_w1q<false> / k_w2q<.., false>
 // in ncx_sm86_experts.cuh), so an expert may be computed on either side without changing the text. Compiled with -mavx2 -mfma -mf16c -ffp-contract=off.
 // What has to match: one int8 scale per 128 activations, an exact integer dot of 8 weights per "lane", per lane the fma chain over the 256-weight
 // superblocks in order, then the reduction of the 32 lanes in the order 16, 8, 4, 2, 1. The activation 16 tanh(h / 16) is a polynomial below h = 10
 // (same coefficients and fma order as the device library); above it the device uses its approximate exp / rcp instructions, taken from a table the GPU filled.
 #include "ncx_cpu_expert_impl.hpp"
 
+#include <bit>
 #include <immintrin.h>
 
 namespace ncx::cpux {
@@ -78,7 +79,7 @@ inline void dec64(const Tables& T, const uint8_t* w, const uint8_t* hi, Dec& d) 
 template <int C, int M>
 void rows_x(const Tables& T, const uint8_t* base, int rows, int K, int r0, int nrows, const int8_t* const* xq, const float* const* xsc, float* const* outs) {
     const int nsb = K >> 8;
-    const size_t sbb = C == DC_MX ? 128 : (C == DC_E8P ? 70 : 102);
+    const size_t sbb = C == DC_MX ? 128 : (size_t)sb_bytes(C);  // MXFP4: 256 x 4 bits, the scales follow the rows
     const size_t rowb = (size_t)nsb * sbb;
     for (int i = 0; i < nrows; ++i) {
         const uint8_t* rowp = base + (size_t)(r0 + i) * rowb;
@@ -134,41 +135,43 @@ struct Ftz {  // the device kernels flush denormals
 
 }  // namespace
 
-bool gpux_code_ok(int c) { return c == DC_MX || c == DC_E8P || c == DC_S3; }
-
-void gpux_rows(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const int8_t* const* xq, const float* const* xsc, int M, float* const* outs) {
+void exact_rows(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const int8_t* const* xq, const float* const* xsc, int M, float* const* outs) {
     Ftz f;
     if (code == DC_MX) rows_m<DC_MX>(T, base, rows, K, r0, nrows, xq, xsc, M, outs);
     else if (code == DC_E8P) rows_m<DC_E8P>(T, base, rows, K, r0, nrows, xq, xsc, M, outs);
     else rows_m<DC_S3>(T, base, rows, K, r0, nrows, xq, xsc, M, outs);
 }
 
-// one 128-block: [act] [FWHT128] quantise -> q[128], *scale. mode as post128: bit 0 activation, bit 1 transform. h is overwritten.
-void gpux_post128(float* h, int mode, const float* act_tab, int8_t* q, float* scale) {
+// h[i] = (16 tanh(h[i] / 16))^2, 0 for h <= 0. n is a multiple of 8; act_tab is only read for h >= 10.
+void exact_act(float* h, int n, const float* act_tab) {
     Ftz f;
-    if (mode & 1) {
-        const __m256 z = _mm256_setzero_ps(), k16 = _mm256_set1_ps(16.0f), inv = _mm256_set1_ps(0.0625f), ten = _mm256_set1_ps(10.0f);
-        for (int i = 0; i < 128; i += 8) {
-            const __m256 v = _mm256_loadu_ps(h + i);
-            const __m256 x = _mm256_max_ps(_mm256_mul_ps(v, inv), z);
-            const __m256 t = _mm256_mul_ps(x, x);
-            __m256 p = _mm256_fmadd_ps(t, _mm256_set1_ps(-0x1.758e7ap-8f), _mm256_set1_ps(0x1.521192p-6f));
-            p = _mm256_fmadd_ps(t, p, _mm256_set1_ps(-0x1.b8389cp-5f));
-            p = _mm256_fmadd_ps(t, p, _mm256_set1_ps(0x1.110704p-3f));
-            p = _mm256_fmadd_ps(t, p, _mm256_set1_ps(-0x1.555532p-2f));
-            const __m256 c = _mm256_mul_ps(_mm256_fmadd_ps(t, _mm256_mul_ps(x, p), x), k16);
-            const int big = _mm256_movemask_ps(_mm256_cmp_ps(v, ten, _CMP_GE_OQ));
-            alignas(32) float vv[8];
-            if (big) _mm256_store_ps(vv, v);
-            _mm256_storeu_ps(h + i, _mm256_mul_ps(c, c));
-            for (int b = big; b; b &= b - 1) {
-                const int k = _tzcnt_u32((unsigned)b);
-                uint32_t u;
-                std::memcpy(&u, &vv[k], 4);
-                h[i + k] = u >= GPUX_ACT_HI ? 256.0f : act_tab[u - GPUX_ACT_LO];
-            }
+    const __m256 z = _mm256_setzero_ps(), k16 = _mm256_set1_ps(16.0f), inv = _mm256_set1_ps(0.0625f), ten = _mm256_set1_ps(10.0f);
+    for (int i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(h + i);
+        const __m256 x = _mm256_max_ps(_mm256_mul_ps(v, inv), z);
+        const __m256 t = _mm256_mul_ps(x, x);
+        __m256 p = _mm256_fmadd_ps(t, _mm256_set1_ps(-0x1.758e7ap-8f), _mm256_set1_ps(0x1.521192p-6f));
+        p = _mm256_fmadd_ps(t, p, _mm256_set1_ps(-0x1.b8389cp-5f));
+        p = _mm256_fmadd_ps(t, p, _mm256_set1_ps(0x1.110704p-3f));
+        p = _mm256_fmadd_ps(t, p, _mm256_set1_ps(-0x1.555532p-2f));
+        const __m256 c = _mm256_mul_ps(_mm256_fmadd_ps(t, _mm256_mul_ps(x, p), x), k16);
+        const int big = _mm256_movemask_ps(_mm256_cmp_ps(v, ten, _CMP_GE_OQ));
+        alignas(32) float vv[8];
+        if (big) _mm256_store_ps(vv, v);
+        _mm256_storeu_ps(h + i, _mm256_mul_ps(c, c));
+        for (int b = big; b; b &= b - 1) {
+            const int k = std::countr_zero((unsigned)b);
+            uint32_t u;
+            std::memcpy(&u, &vv[k], 4);
+            h[i + k] = u >= EXACT_ACT_HI ? 256.0f : act_tab[u - EXACT_ACT_LO];
         }
     }
+}
+
+// one 128-block: [act] [FWHT128] quantise -> q[128], *scale. mode as post128: bit 0 activation, bit 1 transform. h is overwritten.
+void exact_post128(float* h, int mode, const float* act_tab, int8_t* q, float* scale) {
+    Ftz f;
+    if (mode & 1) exact_act(h, 128, act_tab);
     if (mode & 2) post128_avx2(h, 2);
     const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
     __m256 mx = _mm256_setzero_ps();
