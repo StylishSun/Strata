@@ -2,6 +2,8 @@
 // .strata pack. Reference: plain double-precision scalar decode + math in this file. Optional --gpu: the same experts
 // through launch_expert_pairs (ncx_kernels.cu).
 //   ncx_cpu_expert_test <pack.strata> [--n-acc 60] [--n-bench 480] [--threads 1,8,16] [--iters 3] [--gpu] [--seed 1]
+//   ncx_cpu_expert_test <pack.strata> --exact [--n-acc 60] [--threads 1,8]: is the exact mode bit for bit the GPU's int8 decode kernels? (HIP cards)
+#include "ncx_cpu_exact_check.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_iq_codec.cuh"
 #include "ncx_kernels.hpp"
@@ -396,6 +398,29 @@ std::string pair_name(int c1, int c2) {
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); std::exit(2); } } while (0)
 
+// exact mode against the GPU, with the engine's startup check on more experts
+int run_exact_test(const ncx::Pack& pk, const std::vector<const ncx::Expert*>& ex, const std::vector<int>& thr) {
+    for (const ncx::Expert* x : ex)
+        if (!ncx::NcxCpuExpertPool::exact_codec(x->c1) || !ncx::NcxCpuExpertPool::exact_codec(x->c2)) { std::fprintf(stderr, "no exact kernel for this format\n"); return 1; }
+    std::vector<float> act(ncx::NcxCpuExpertPool::exact_table_size());
+    if (!ncx::read_device_activation(ncx::NcxCpuExpertPool::exact_table_first(), act.data(), act.size(), 0)) { std::fprintf(stderr, "device error\n"); return 1; }
+    bool ok = true;
+    for (int T : thr) {
+        ncx::NcxCpuExpertPool pool(T, pk.e8p);
+        if (!pool.set_exact(act)) { std::fprintf(stderr, "exact mode not available\n"); return 1; }
+        const bool same_act = ncx::exact_activation_matches(pool, 0);
+        std::printf("exact    %d threads activation %s\n", T, same_act ? "PASS" : "FAIL");
+        const auto counts = ncx::compare_exact_experts(pk, ex, pool, 0);
+        ok = ok && same_act && !counts.empty();
+        for (const auto& [codecs, c] : counts) {
+            std::printf("exact    %d threads %-8s %zu of %zu floats differ from the GPU  %s\n", T, pair_name(codecs.first, codecs.second).c_str(), c.differ, c.floats, c.differ ? "FAIL" : "PASS");
+            ok = ok && c.differ == 0;
+        }
+    }
+    std::printf("RESULT: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -416,10 +441,10 @@ int main(int argc, char** argv) {
         }
         return run_iq_self_test(thr, iters, seed);
     }
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <pack.strata|--iq-test> [--n-acc N] [--n-bench N] [--threads 1,8,16] [--iters N] [--gpu]\n", argv[0]); return 1; }
+    if (argc < 2) { std::fprintf(stderr, "usage: %s <pack.strata|--iq-test> [--n-acc N] [--n-bench N] [--threads 1,8,16] [--iters N] [--gpu|--exact]\n", argv[0]); return 1; }
     std::string path = argv[1];
     int n_acc = 60, n_bench = 480, iters = 3, seed = 1;
-    bool gpu = false, indep = false;
+    bool gpu = false, indep = false, exact = false;
     int stress = 0;
     bool lat_only = false, use_mmap = false;
     std::vector<int> thr = {1, 8, 16};
@@ -431,6 +456,7 @@ int main(int argc, char** argv) {
         else if (a == "--iters") iters = std::atoi(nx());
         else if (a == "--seed") seed = std::atoi(nx());
         else if (a == "--gpu") gpu = true;
+        else if (a == "--exact") exact = true;
         else if (a == "--indep") indep = true;
         else if (a == "--stress") stress = std::atoi(nx());
         else if (a == "--lat-only") lat_only = true;
@@ -469,6 +495,11 @@ int main(int argc, char** argv) {
         return out;
     };
     const std::vector<size_t> acc_ids = pick(n_acc);
+    if (exact) {
+        std::vector<const ncx::Expert*> ex;
+        for (size_t id : acc_ids) ex.push_back(&pk.experts[id]);
+        return run_exact_test(pk, ex, thr);
+    }
     const std::vector<size_t> bench_ids = pick(n_bench);
 
     auto eff_flags = [](const ncx::Expert& x) {

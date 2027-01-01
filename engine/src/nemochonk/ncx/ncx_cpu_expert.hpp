@@ -10,6 +10,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace ncx {
 
@@ -51,8 +52,17 @@ public:
     // NCX_CPU_INT8=1 turns it on); force_isa() turns it off.
     bool set_int8(bool on);
     bool int8() const;
+    // Exact mode: the int8 path with the same bits as the GPU's int8 decode kernels (sm86q::k_w1q / k_w2q, one int8 plane), so the text does not depend
+    // on where an expert is computed. AVX2; every job's codecs must pass exact_codec(). act_tab: exact_table_size() values of the device's activation for
+    // the floats with the bits exact_table_first() + i; an empty table turns the mode off, as do set_int8() and force_isa(). Returns whether it is active.
+    bool set_exact(std::vector<float> act_tab);
+    bool exact() const;
+    void exact_activation(float* h, int n) const;  // the mode's activation in place, for the check against the device; n: multiple of 8
+    static bool exact_codec(int code);  // MXFP4, S3_K, S2_E8P
+    static uint32_t exact_table_first();
+    static size_t exact_table_size();
     // Jobs can share a multi-RHS kernel when both weight addresses, both codecs and the W2 rotation match.
-    // Grouping decodes each weight once (default on; env NCX_CPU_GROUP=0 off). Not used in int8 mode.
+    // Grouping decodes each weight once (default on; env NCX_CPU_GROUP=0 off). Not used in int8 mode (used in exact mode).
     void set_grouping(bool on);
     // Toggle lazy async CPU-side bit-exact 4-bit R4 repack cache for GGUF IQ1_M..IQ3_S W1 matrices.
     void set_w1_r4(bool on, bool sync_build = false);

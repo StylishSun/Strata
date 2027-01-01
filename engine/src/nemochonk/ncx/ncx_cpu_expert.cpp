@@ -275,14 +275,19 @@ struct NcxCpuExpertPool::Impl {
     RowsDotQFn qdot = nullptr;
     bool use_q = false;
     bool allow_avxvnni = true;
+    // exact mode (set_exact): the int8 path with other kernels, and with grouping. xdot != nullptr: on
+    RowsDotExactFn xdot = nullptr;
+    PostExactFn xpost = nullptr;
+    QuantActFn quant = quant_act;
+    std::vector<float> act_tab;
     uint8_t s3perm[64] = {};     // S3_K activation order of the active int8 kernels
     struct QBuf {
         std::vector<int8_t> qn, qs, qm;
         std::vector<float> d, s;
         void resize(size_t n) { qn.resize(n); qs.resize(n); qm.resize(n); d.resize(n / 64); s.resize(n / 64); }
         QAct at(size_t off) const { return QAct{qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64}; }
-        void quant(const float* x, int n, size_t off, const uint8_t* perm) {
-            quant_act(x, n, perm, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
+        void quant(QuantActFn fn, const float* x, int n, size_t off, const uint8_t* perm) {
+            fn(x, n, perm, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
         }
     };
     QBuf q1, q2;                 // q1: [n][768] W1 inputs, q2: [n][4096] W2 inputs
@@ -307,7 +312,7 @@ struct NcxCpuExpertPool::Impl {
     std::vector<uint8_t> u_w1_kind;              // [nu] R4 kind
     std::unique_ptr<std::atomic<int>[]> iq_q2_ready;  // per unit (row-split mode): 1 once W2 Q8KBlk is ready
     // Units: jobs sharing the same expert weights and rotation are grouped, up to UMAX per unit, and run
-    // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit.
+    // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit, unless it is exact.
     static constexpr int UMAX = 8;
     RowsDotMFn dotm = rows_dot_m_scalar;
     Post128Fn post = post128_scalar;
@@ -320,6 +325,11 @@ struct NcxCpuExpertPool::Impl {
     bool whole = false;
     int m1 = 1, m2 = 1;          // FWHT blocks per W1 item, 16-row groups per W2 item
     int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per unit in each phase
+
+    void post_block(float* h, int mode) const {
+        if (xdot) xpost(h, mode, act_tab.data());
+        else post(h, mode);
+    }
 
     // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
     void w1_blocks(int u, int b, int nb) {
@@ -369,6 +379,11 @@ struct NcxCpuExpertPool::Impl {
                 } else {
                     iq_qdot(j0.c1, j0.slab, W1_COLS / 256, bb * P1_BLK, P1_BLK, q1p, M, outs);
                 }
+            } else if (xdot) {
+                QAct qs[UMAX];
+                float* outs[UMAX];
+                for (int m = 0; m < M; ++m) { qs[m] = q1.at((size_t)q1idx[(size_t)mj[m]] * W1_COLS); outs[m] = h[m]; }
+                xdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, qs, M, outs);
             } else if (M == 1) {
                 const int j = mj[0];
                 if (iq_dot && j0.c1 >= DC_IQ1_S && j0.c1 <= DC_Q8_0) iq_dot(j0.c1, j0.slab, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
@@ -382,10 +397,10 @@ struct NcxCpuExpertPool::Impl {
             }
             for (int m = 0; m < M; ++m) {
                 float* hm = h[m];
-                post(hm, pmode);
+                post_block(hm, pmode);
                 const size_t off = (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK;
                 std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
-                if (use_q) q2.quant(hm, P1_BLK, off, s3perm);
+                if (use_q) q2.quant(quant, hm, P1_BLK, off, s3perm);
             }
         }
     }
@@ -410,6 +425,13 @@ struct NcxCpuExpertPool::Impl {
                 outs[m] = jobs[mj[m]].y + r0;
             }
             iq_qdot(j0.c2, w2_base, W2_COLS / 256, r0, nr, q2p, M, outs);
+            return;
+        }
+        if (xdot) {
+            QAct qs[UMAX];
+            float* outs[UMAX];
+            for (int m = 0; m < M; ++m) { qs[m] = q2.at((size_t)mj[m] * W1_ROWS); outs[m] = jobs[mj[m]].y + r0; }
+            xdot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, qs, M, outs);
             return;
         }
         if (M == 1) {
@@ -593,6 +615,8 @@ bool NcxCpuExpertPool::set_int8(bool on) {
     Impl& I = *p_;
     I.use_q = false;
     I.qdot = nullptr;
+    I.xdot = nullptr;
+    I.quant = quant_act;
 #if defined(NCX_CPUX_HAVE_X86)
     if (on && I.dot == rows_dot_avx512 && cpu_has("avx512vnni")) {
         I.qdot = rows_dot_q_avx512vnni;
@@ -614,7 +638,33 @@ bool NcxCpuExpertPool::set_int8(bool on) {
     (void)on;
     return I.use_q;
 }
-bool NcxCpuExpertPool::int8() const { return p_->use_q; }
+bool NcxCpuExpertPool::int8() const { return p_->qdot != nullptr; }
+uint32_t NcxCpuExpertPool::exact_table_first() { return EXACT_ACT_LO; }
+size_t NcxCpuExpertPool::exact_table_size() { return (size_t)(EXACT_ACT_HI - EXACT_ACT_LO); }
+bool NcxCpuExpertPool::exact_codec(int code) { return code == DC_MX || code == DC_S3 || code == DC_E8P; }
+bool NcxCpuExpertPool::exact() const { return p_->xdot != nullptr; }
+bool NcxCpuExpertPool::set_exact(std::vector<float> act_tab) {
+    Impl& I = *p_;
+    if (I.pending) I.finish();
+    set_int8(int8());  // exact mode off, int8 mode as it was
+    I.act_tab = std::move(act_tab);
+#if defined(NCX_CPUX_HAVE_X86)
+    if (I.act_tab.size() == exact_table_size() && cpu_has("avx2")) {
+        I.xdot = rows_dot_exact_avx2;
+        I.xpost = post128_exact_avx2;
+        I.quant = quant_act_exact_avx2;
+        for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem_avx2(p);
+        I.use_q = true;
+    }
+#endif
+    return exact();
+}
+void NcxCpuExpertPool::exact_activation(float* h, int n) const {
+#if defined(NCX_CPUX_HAVE_X86)
+    if (exact()) act_exact_avx2(h, n, p_->act_tab.data());
+#endif
+    (void)h; (void)n;
+}
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
 void NcxCpuExpertPool::set_w1_r4(bool on, bool sync_build) {
     Impl& I = *p_;
@@ -645,7 +695,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.mem.clear();
     I.ustart.clear();
     I.ulen.clear();
-    if (I.group && !I.use_q && n > 1) {
+    if (I.group && (!I.use_q || I.xdot) && n > 1) {
         I.sortbuf.resize((size_t)n);
         for (int j = 0; j < n; ++j) I.sortbuf[(size_t)j] = {jobs[j].slab, j};
         std::sort(I.sortbuf.begin(), I.sortbuf.end());
@@ -716,7 +766,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         float* d = I.zh_buf.data() + zi * W1_COLS;
         ++zi;
         std::memcpy(d, jb.z, W1_COLS * sizeof(float));
-        for (int b = 0; b < W1_COLS; b += 128) I.post(d + b, 2);
+        for (int b = 0; b < W1_COLS; b += 128) I.post_block(d + b, 2);
         I.x1[(size_t)j] = d;
     }
     if (I.has_iq) {
@@ -765,7 +815,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
             if (found < 0) {
                 found = nq++;
                 const size_t off = (size_t)found * W1_COLS;
-                I.q1.quant(I.x1[(size_t)j], W1_COLS, off, I.s3perm);
+                I.q1.quant(I.quant, I.x1[(size_t)j], W1_COLS, off, I.s3perm);
             }
             I.q1idx[(size_t)j] = found;
         }

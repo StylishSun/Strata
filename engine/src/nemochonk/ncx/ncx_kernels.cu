@@ -1136,6 +1136,10 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     }
     if (g_probe) g_probe("x_w2");
 }
+__global__ void k_act_table(float* __restrict__ out, uint32_t b0, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = act_relu2(__uint_as_float(b0 + (uint32_t)i), 16.0f);
+}
+void launch_act_table(float* out, uint32_t first_bits, int n, cudaStream_t st) { k_act_table<<<256, 256, 0, st>>>(out, first_bits, n); }
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
 #if !defined(STRATA_USE_HIP)
     // P15: FP64 summation on prefill (T > 8) makes forward() and prefill_super() bit-identical regardless of VRAM pool order;

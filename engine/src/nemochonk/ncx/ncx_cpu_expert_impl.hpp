@@ -96,7 +96,14 @@ struct QAct {
 // decode (position p = 16h+i -> element 4i+h)
 inline int s3_perm_elem(int p) { const int j = p >> 3, k = p & 7; return 32 * (j & 1) + 8 * (j >> 1) + k; }
 inline int s3_perm_elem_avx2(int p) { return 4 * (p & 15) + (p >> 4); }
+// the two reordered copies of one 64-block
+inline void order_act(const int8_t* qn, const uint8_t* s3perm, int8_t* qs3, int8_t* qmx) {
+    for (int p = 0; p < 64; ++p) qs3[p] = qn[s3perm[p]];
+    for (int c = 0; c < 64; c += 32)
+        for (int i = 0; i < 16; ++i) { qmx[c + i] = qn[c + 2 * i]; qmx[c + 16 + i] = qn[c + 2 * i + 1]; }
+}
 // quantise n (multiple of 64) floats
+using QuantActFn = void (*)(const float* x, int n, const uint8_t* s3perm, int8_t* qn, int8_t* qs3, int8_t* qmx, float* d, float* qsum);
 inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, int8_t* qs3, int8_t* qmx, float* d, float* qsum) {
     for (int b = 0; b < n; b += 64) {
         float amax = 0.f;
@@ -109,9 +116,7 @@ inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, 
             qn[b + i] = (int8_t)q;
             s += q;
         }
-        for (int p = 0; p < 64; ++p) qs3[b + p] = qn[b + s3perm[p]];
-        for (int c = 0; c < 64; c += 32)
-            for (int i = 0; i < 16; ++i) { qmx[b + c + i] = qn[b + c + 2 * i]; qmx[b + c + 16 + i] = qn[b + c + 2 * i + 1]; }
+        order_act(qn + b, s3perm, qs3 + b, qmx + b);
         d[b >> 6] = dd;
         qsum[b >> 6] = (float)s;
     }
@@ -119,6 +124,11 @@ inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, 
 // int8 kernel: codes it does not handle fall back to the float kernel with x
 using RowsDotQFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                             const float* x, const QAct& q, float* out);
+// exact mode (same bits as the GPU's int8 decode kernels): multi-RHS over int8 activations; the activation values for h = 10 .. 160 are taken from the
+// GPU, indexed by the bits of the float
+constexpr uint32_t EXACT_ACT_LO = 0x41200000u, EXACT_ACT_HI = 0x43200000u;
+using RowsDotExactFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const QAct* q, int M, float* const* outs);
+using PostExactFn = void (*)(float* h, int mode, const float* act_tab);
 
 #if defined(NCX_CPUX_HAVE_X86)
 void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
@@ -129,6 +139,10 @@ void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, i
 void rows_dot_q_avxvnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                         const float* x, const QAct& q, float* out);
 #endif
+void rows_dot_exact_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const QAct* q, int M, float* const* outs);
+void act_exact_avx2(float* h, int n, const float* act_tab);
+void post128_exact_avx2(float* h, int mode, const float* act_tab);
+void quant_act_exact_avx2(const float* x, int n, const uint8_t* s3perm, int8_t* qn, int8_t* qs3, int8_t* qmx, float* d, float* qsum);
 void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,

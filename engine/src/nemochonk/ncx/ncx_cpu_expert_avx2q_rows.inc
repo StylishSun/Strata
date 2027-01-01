@@ -2,7 +2,7 @@
 // ncx_cpu_expert_avx2q.cpp: once for plain AVX2 (NCX_Q_VNNI=0, vpmaddubsw+vpmaddwd) and once
 // under target("avxvnni") (NCX_Q_VNNI=1, VEX vpdpbusd). Both produce bit-identical sums because
 // the max per-pair magnitude is <= 2 * 12 * 127 = 3048 (no int16 saturation in vpmaddubsw).
-// Expects: NCX_Q_VNNI (0 or 1), NCX_Q_FN (target attribute or empty), hsum8(), sb_eff().
+// Expects: NCX_Q_VNNI (0 or 1), NCX_Q_FN (target attribute or empty), hsum8(), sb_eff(), e8p_dec(), s3_dec(), mx_dec().
 
 NCX_Q_FN inline __m256i q_dpbusd(__m256i acc, __m256i u, __m256i s) {
 #if NCX_Q_VNNI
@@ -15,13 +15,6 @@ NCX_Q_FN inline __m256i q_dpbusd(__m256i acc, __m256i u, __m256i s) {
 template <int R>
 NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int nsb,
                                   const int8_t* xq, const float* d, float* out) {
-    const uint64_t* t64 = reinterpret_cast<const uint64_t*>(T.e8p_raw);
-    const __m256i bits = _mm256_set1_epi64x((long long)0x8040201008040201ull);
-    // sign byte of group g sits at byte 2g+1 of the 16 pair bytes; spread it over the 8 bytes of that group
-    const __m256i shA = _mm256_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3,
-                                         5, 5, 5, 5, 5, 5, 5, 5, 7, 7, 7, 7, 7, 7, 7, 7);
-    const __m256i shB = _mm256_setr_epi8(9, 9, 9, 9, 9, 9, 9, 9, 11, 11, 11, 11, 11, 11, 11, 11,
-                                         13, 13, 13, 13, 13, 13, 13, 13, 15, 15, 15, 15, 15, 15, 15, 15);
     __m256 acc[R];
     for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
     for (int s = 0; s < nsb; ++s) {
@@ -33,17 +26,8 @@ NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t 
             const __m256i xB = _mm256_loadu_si256((const __m256i*)(xq + 64 * sub + 32));
             const float dsub = d[sub];
             for (int r = 0; r < R; ++r) {
-                const uint8_t* q = sbp[r] + 6 + 16 * j;
-                uint64_t w0, w1;
-                std::memcpy(&w0, q, 8);
-                std::memcpy(&w1, q + 8, 8);
-                const __m256i mA = _mm256_setr_epi64x((long long)t64[w0 & 0xFF], (long long)t64[(w0 >> 16) & 0xFF],
-                                                      (long long)t64[(w0 >> 32) & 0xFF], (long long)t64[(w0 >> 48) & 0xFF]);
-                const __m256i mB = _mm256_setr_epi64x((long long)t64[w1 & 0xFF], (long long)t64[(w1 >> 16) & 0xFF],
-                                                      (long long)t64[(w1 >> 32) & 0xFF], (long long)t64[(w1 >> 48) & 0xFF]);
-                const __m256i p = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)q));
-                const __m256i sA = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(p, shA), bits), bits);
-                const __m256i sB = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(p, shB), bits), bits);
+                __m256i mA, mB, sA, sB;
+                e8p_dec(T, sbp[r] + 6 + 16 * j, mA, mB, sA, sB);
                 __m256i dp = q_dpbusd(_mm256_setzero_si256(), mA, _mm256_sub_epi8(_mm256_xor_si256(xA, sA), sA));
                 dp = q_dpbusd(dp, mB, _mm256_sub_epi8(_mm256_xor_si256(xB, sB), sB));
                 const __m256 sc = _mm256_set1_ps(sb_eff(sbp[r], j) * dsub);
@@ -55,24 +39,18 @@ NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t 
 }
 
 NCX_Q_FN inline float row_s3_q(const uint8_t* rowp, int nsb, const int8_t* xq, const float* d, const float* qs) {
-    const __m128i m3 = _mm_set1_epi8(3), m4 = _mm_set1_epi8(4), m15 = _mm_set1_epi8(15);
     __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     float bias = 0.f;
     for (int s = 0; s < nsb; ++s) {
         const uint8_t* sb = rowp + (size_t)s * 102;
         for (int j = 0; j < 4; ++j) {
-            const __m128i L = _mm_loadu_si128((const __m128i*)(sb + 6 + 16 * j));
-            const __m128i H = _mm_loadl_epi64((const __m128i*)(sb + 70 + 8 * j));
-            const __m128i N = _mm_unpacklo_epi8(_mm_and_si128(H, m15), _mm_and_si128(_mm_srli_epi16(H, 4), m15));
-            const __m128i q0 = _mm_or_si128(_mm_and_si128(L, m3), _mm_and_si128(_mm_slli_epi16(N, 2), m4));
-            const __m128i q1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 2), m3), _mm_and_si128(_mm_slli_epi16(N, 1), m4));
-            const __m128i q2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 4), m3), _mm_and_si128(N, m4));
-            const __m128i q3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 6), m3), _mm_and_si128(_mm_srli_epi16(N, 1), m4));
+            __m256i qA, qB;
+            s3_dec(sb, j, qA, qB);
             const int sub = 4 * s + j;
             const __m256i xA = _mm256_loadu_si256((const __m256i*)(xq + 64 * sub));
             const __m256i xB = _mm256_loadu_si256((const __m256i*)(xq + 64 * sub + 32));
-            __m256i dp = q_dpbusd(_mm256_setzero_si256(), _mm256_set_m128i(q1, q0), xA);
-            dp = q_dpbusd(dp, _mm256_set_m128i(q3, q2), xB);
+            __m256i dp = q_dpbusd(_mm256_setzero_si256(), qA, xA);
+            dp = q_dpbusd(dp, qB, xB);
             const float sc = sb_eff(sb, j) * d[sub];
             bias += sc * qs[sub];
             if (j & 1) acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), _mm256_set1_ps(sc), acc1);
@@ -86,8 +64,6 @@ NCX_Q_FN inline float row_s3_q(const uint8_t* rowp, int nsb, const int8_t* xq, c
 template <int R>
 NCX_Q_FN inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uint8_t* scb, size_t rb, size_t sbn,
                                  int r0, int nb, const int8_t* xq, const float* d, const uint8_t* nz, float* out) {
-    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i m15 = _mm_set1_epi8(15);
     __m256 acc[R];
     const uint8_t* wr[R];
     const uint8_t* sc[R];
@@ -101,10 +77,7 @@ NCX_Q_FN inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uin
         const __m256i x = _mm256_loadu_si256((const __m256i*)(xq + 32 * c));
         const float dc = d[c >> 1];
         for (int r = 0; r < R; ++r) {
-            const __m128i raw = _mm_loadu_si128((const __m128i*)(wr[r] + 16 * c));
-            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m15));
-            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m15));
-            const __m256i W = _mm256_set_m128i(hi, lo);
+            const __m256i W = mx_dec(wr[r] + 16 * c);
             const __m256i dp = q_dpbusd(_mm256_setzero_si256(), _mm256_abs_epi8(W), _mm256_sign_epi8(x, W));
             const __m256 s = _mm256_set1_ps(T.mx_half[sc[r][c]] * dc);
             acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), s, acc[r]);

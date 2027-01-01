@@ -20,6 +20,7 @@
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_ram_policy.hpp"
+#include "ncx_cpu_exact_check.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
@@ -1443,6 +1444,9 @@ struct Engine {
     bool encode_image_elastic(NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw,
                               std::string& err, const std::function<bool()>& cancel_fn = {}, VisionElasticScope* batch_scope = nullptr);
     int cpu_threads = -1, cpu_admit = 3;
+#if defined(STRATA_USE_HIP)
+    void setup_cpu_exact();
+#endif
     static constexpr int CPU_SHORT_MAX_T = 128;
     static constexpr size_t CPU_SHORT_MAX_JOBS = 512;
     int cpu_short_max_t = [] { const char* v = std::getenv("NCX_CPU_SHORT_T"); return v ? std::max(0, std::min(256, std::atoi(v))) : CPU_SHORT_MAX_T; }();
@@ -5063,6 +5067,9 @@ void Engine::setup_experts() {
                 ? std::max<size_t>(cpu_t * TOPK, (size_t)std::min<int>((int)cpu_t_alloc * TOPK, (cpu_short_max_t > 128) ? 1024 : (int)CPU_SHORT_MAX_JOBS))
                 : (cpu_t * TOPK);
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+#if defined(STRATA_USE_HIP)
+            setup_cpu_exact();
+#endif
             h_lat.assign(cpu_t_alloc * LAT, 0);
             h_zf.assign(cpu_t_alloc * LAT, 0.f);
             h_ycpu.assign(cpu_jobs_cap * LAT, 0.f);
@@ -7191,6 +7198,36 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     }
     return T;
 }
+
+#if defined(STRATA_USE_HIP)
+// NCX_CPU_EXACT=1 (opt-in): the CPU experts give the same bits as this card's int8 decode kernels, so the text does not depend on where a miss was computed.
+void Engine::setup_cpu_exact() {
+    const char* v = std::getenv("NCX_CPU_EXACT");
+    if (!v || std::atoi(v) == 0) return;
+    auto off = [](const char* why) { std::fprintf(stderr, "[ncx] CPU experts: same bits as the GPU kernels: off (%s)\n", why); };
+    if (acfg.expert_i8 != 1) return off("this card does not use the one-plane int8 kernels");
+    for (const ncx::Expert& x : pack.experts)
+        if (x.bytes && !(ncx::NcxCpuExpertPool::exact_codec(x.c1) && ncx::NcxCpuExpertPool::exact_codec(x.c2))) return off("the pack has a weight format without an exact kernel");
+    std::vector<float> act(ncx::NcxCpuExpertPool::exact_table_size());  // 128 MiB of RAM
+    if (!ncx::read_device_activation(ncx::NcxCpuExpertPool::exact_table_first(), act.data(), act.size(), st)) return off("no VRAM for the activation table");
+    if (!cpool->set_exact(std::move(act))) return off("needs a CPU with AVX2");
+    // startup check: the activation, then 10 real experts of the pack (every codec pair)
+    std::map<std::pair<int, int>, std::vector<const ncx::Expert*>> by;
+    for (const ncx::Expert& x : pack.experts) if (x.bytes) by[{x.c1, x.c2}].push_back(&x);
+    std::vector<const ncx::Expert*> ex;
+    for (size_t round = 0; round < 10; ++round)
+        for (const auto& [codecs, v] : by) if (ex.size() < 10 && round < v.size()) ex.push_back(v[round * std::max<size_t>(1, v.size() / 10)]);
+    bool same = ncx::exact_activation_matches(*cpool, st);
+    if (same) {
+        const auto counts = ncx::compare_exact_experts(pack, ex, *cpool, st);
+        same = !counts.empty();
+        for (const auto& [codecs, c] : counts) same = same && c.differ == 0;
+    }
+    if (!same) { cpool->set_exact({}); return off("the startup check did not find equal bits on this card"); }
+    cpu_short_max_t = std::min(cpu_short_max_t, 8);  // prompt chunks of 32 and more rows run other GPU kernels: no CPU share there (short-prefill hybrid off)
+    std::fprintf(stderr, "[ncx] CPU experts: same bits as the GPU kernels: on (checked on this card)\n");
+}
+#endif
 
 // give the slots back: untouched lent slots are reused directly (zero PCIe copy!); clobbered ones are batch-restored
 void Engine::pp_end() {
